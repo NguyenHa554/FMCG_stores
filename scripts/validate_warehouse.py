@@ -49,7 +49,7 @@ def main() -> None:
                 """
                 select table_name
                 from information_schema.tables
-                where table_schema = 'main'
+                where table_schema = 'marts'
                   and table_type = 'BASE TABLE'
                 """
             ).fetchall()
@@ -59,9 +59,21 @@ def main() -> None:
             raise RuntimeError(f"Missing published models: {', '.join(missing)}")
 
         for model in PUBLISHED_MODELS:
-            count = con.execute(f"select count(*) from main.{model}").fetchone()[0]
+            count = con.execute(f"select count(*) from marts.{model}").fetchone()[0]
             if count == 0:
-                raise RuntimeError(f"main.{model} is empty")
+                raise RuntimeError(f"marts.{model} is empty")
+        daily_count, dated_count = con.execute(
+            """
+            select
+                (select coalesce(sum(total_transactions), 0) from intermediate.int_sales_daily),
+                (select count(SalesDate) from intermediate.int_sales_metrics)
+            """
+        ).fetchone()
+        if daily_count != dated_count:
+            raise RuntimeError(
+                f"Daily transactions ({daily_count:,}) do not match dated sales "
+                f"({dated_count:,})"
+            )
     finally:
         con.close()
 

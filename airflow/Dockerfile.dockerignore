@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!airflow/
+airflow/*
+!airflow/Dockerfile
+!airflow/Dockerfile.dockerignore

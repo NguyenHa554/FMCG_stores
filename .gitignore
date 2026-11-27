@@ -20,6 +20,7 @@ __pycache__/
 # DuckDB warehouse files
 *.duckdb
 *.duckdb.wal
+/airflow/warehouse/
 
 # ZCode workspace state
 .zcode/

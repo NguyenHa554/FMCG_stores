@@ -1,6 +1,7 @@
 """Assert deterministic Power BI mart results produced from ci/fixtures."""
 
 import argparse
+from datetime import date
 from pathlib import Path
 
 import duckdb
@@ -51,21 +52,38 @@ def main() -> None:
         assert_rows(con, "select count(*) from raw.sales", [(6,)], "raw sales count")
         assert_rows(
             con,
-            "select count(*) from main.int_sales_metrics where SalesDate is null",
+            "select count(*) from intermediate.int_sales_metrics where SalesDate is null",
             [(1,)],
             "null sales date coverage",
         )
         assert_rows(
             con,
-            "select round(sum(Revenue), 2) from main.int_sales_metrics",
+            "select round(sum(Revenue), 2) from intermediate.int_sales_metrics",
             [(73.0,)],
             "corrected total revenue",
         )
         assert_rows(
             con,
             """
+            select SalesDay, total_transactions, total_quantity,
+                   total_revenue, total_customers
+            from intermediate.int_sales_daily
+            order by SalesDay
+            """,
+            [
+                (date(2018, 1, 5), 1, 2, 18.0, 1),
+                (date(2018, 1, 20), 1, 3, 15.0, 1),
+                (date(2018, 2, 10), 1, 1, 10.0, 1),
+                (date(2018, 2, 15), 1, 4, 15.0, 1),
+                (date(2018, 3, 1), 1, 1, 10.0, 1),
+            ],
+            "daily sales metrics",
+        )
+        assert_rows(
+            con,
+            """
             select SalesMonth, sum(category_revenue), max(monthly_revenue)
-            from main.mart_revenue
+            from marts.mart_revenue
             group by SalesMonth
             order by SalesMonth
             """,
@@ -80,7 +98,7 @@ def main() -> None:
             con,
             """
             select SalesMonth, growth_rate_pct, is_partial_month
-            from main.mart_revenue
+            from marts.mart_revenue
             qualify row_number() over (
                 partition by SalesMonth order by CategoryName
             ) = 1
@@ -97,7 +115,7 @@ def main() -> None:
             con,
             """
             select customer_type, count(*), sum(total_revenue)
-            from main.mart_customer
+            from marts.mart_customer
             group by customer_type
             order by customer_type
             """,
@@ -111,7 +129,7 @@ def main() -> None:
             con,
             """
             select ProductName, total_quantity, total_revenue
-            from main.mart_product
+            from marts.mart_product
             order by ProductName
             """,
             [
@@ -126,7 +144,7 @@ def main() -> None:
             select SalesPersonName, sum(total_transactions),
                    sum(total_revenue),
                    round(sum(total_revenue) / sum(total_transactions), 4)
-            from main.mart_salesperson
+            from marts.mart_salesperson
             group by SalesPersonName
             order by SalesPersonName
             """,
@@ -140,7 +158,7 @@ def main() -> None:
             con,
             """
             select USRegion, sum(total_revenue)
-            from main.mart_geography
+            from marts.mart_geography
             group by USRegion
             order by USRegion
             """,
@@ -157,7 +175,7 @@ def main() -> None:
             select round(sum(total_revenue), 2)
             from (
                 select total_revenue
-                from main.mart_geography
+                from marts.mart_geography
                 order by total_revenue desc
                 limit 3
             )
