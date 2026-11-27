@@ -44,6 +44,12 @@ jobs:
       - name: Check deterministic fixture results
         run: python scripts/assert_ci_results.py --db-path "$FMCG_DB_PATH"
 
+      - name: Validate fixture warehouse
+        run: python scripts/validate_warehouse.py --db-path "$FMCG_DB_PATH"
+
+      - name: Verify daily sales replay
+        run: python scripts/assert_ci_replay.py --db-path "$FMCG_DB_PATH"
+
       - name: Generate dbt documentation
         run: dbt docs generate --profiles-dir ci --static
 
@@ -59,19 +65,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  release:
-    name: Build release warehouse
-    needs: validate
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      vars.FMCG_RELEASE_ENABLED == 'true' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+  airflow-smoke:
+    name: Airflow smoke test
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 15
     env:
-      FMCG_DATASET_URL: ${{ secrets.FMCG_DATASET_URL }}
-      FMCG_DATASET_SHA256: ${{ vars.FMCG_DATASET_SHA256 }}
+      AIRFLOW_PORT: "18082"
+      COMPOSE_PROJECT_NAME: fmcg-airflow-smoke-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -84,14 +84,89 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Install fixture assertion dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Configure isolated fixture paths
+        run: |
+          warehouse="$(mktemp -d "$RUNNER_TEMP/fmcg-airflow-warehouse.XXXXXX")"
+          # The Airflow user in the container writes to this dedicated bind mount.
+          chmod 0777 "$warehouse"
+          mkdir -p "$RUNNER_TEMP/airflow-diagnostics"
+          echo "FMCG_WAREHOUSE_DIR=$warehouse" >> "$GITHUB_ENV"
+          echo "FMCG_DATASET_DIR=$GITHUB_WORKSPACE/ci/fixtures" >> "$GITHUB_ENV"
+
+      - name: Start Airflow with Docker Compose
+        timeout-minutes: 7
+        run: docker compose -f airflow/compose.yaml up --build -d
+
+      - name: Run both DAGs and verify fixture results
+        shell: bash
+        run: |
+          python -u ci/airflow_smoke.py --db-path "$FMCG_WAREHOUSE_DIR/fmcg.duckdb" \
+            2>&1 | tee "$RUNNER_TEMP/airflow-diagnostics/smoke.log"
+
+      - name: Collect Airflow diagnostics
+        if: failure()
+        run: |
+          diagnostics="$RUNNER_TEMP/airflow-diagnostics"
+          mkdir -p "$diagnostics"
+          docker compose -f airflow/compose.yaml ps -a > "$diagnostics/compose-status.log" 2>&1 || true
+          docker compose -f airflow/compose.yaml logs --no-color > "$diagnostics/compose.log" 2>&1 || true
+          docker compose -f airflow/compose.yaml cp airflow-scheduler:/opt/airflow/logs "$diagnostics/task-logs" \
+            > "$diagnostics/copy-task-logs.log" 2>&1 || true
+
+      - name: Upload Airflow diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: airflow-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/airflow-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Stop Airflow and remove test volumes
+        if: always()
+        run: docker compose -f airflow/compose.yaml down --volumes --remove-orphans
+
+  release:
+    name: Build release warehouse
+    needs: validate
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      vars.FMCG_RELEASE_ENABLED == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Download and verify full dataset
+        env:
+          FMCG_DATASET_URL: ${{ secrets.FMCG_DATASET_URL }}
+          FMCG_DATASET_SHA256: ${{ vars.FMCG_DATASET_SHA256 }}
+        run: |
+          if [ -z "$FMCG_DATASET_URL" ]; then
+            export FMCG_DATASET_URL='https://drive.usercontent.google.com/download?id=10bpDhe5x6ozOLZ0nTz2txlk991D_iWQj&export=download&confirm=t'
+            export FMCG_DATASET_SHA256='aedd34505b277eefc0fb0ff9c15f390fb3bcd4a89a056bf476ae1a082c074d7a'
+          fi
+          python scripts/download_dataset.py --output-dir "$RUNNER_TEMP/Dataset"
+
       - name: Install dependencies
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
       - name: Configure temporary database path
         run: echo "FMCG_DB_PATH=$RUNNER_TEMP/fmcg-$GITHUB_SHA.duckdb" >> "$GITHUB_ENV"
-
-      - name: Download and verify full dataset
-        run: python scripts/download_dataset.py --output-dir "$RUNNER_TEMP/Dataset"
 
       - name: Load full source data
         run: python scripts/load_raw.py --csv-dir "$RUNNER_TEMP/Dataset"

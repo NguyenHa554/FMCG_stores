@@ -52,10 +52,10 @@ The transformation warehouse is **dbt on DuckDB** (migrated from MySQL). All sum
 ```text
 Dataset/*.csv  --scripts/load_raw.py-->  fmcg.duckdb (raw schema)
                                               |
-                    dbt: staging (views) -> intermediate (views/tables) -> 5 Power BI marts
+             dbt schemas: staging (views) -> intermediate (views/tables) -> marts (5 tables)
 ```
 
-The full build (22 models + 74 data tests) runs in about 10 seconds; the same pipeline took ~9 minutes for a single model on MySQL.
+The dbt build creates the warehouse models and runs their data tests.
 
 ### Setup
 
@@ -77,51 +77,115 @@ root by default. Set `FMCG_DB_PATH` to use a different database path.
 # 2. Build all models + tests
 .venv-duckdb/Scripts/dbt build
 
-# 3. Or run/serve pieces
-.venv-duckdb/Scripts/dbt run --select marts
+# 3. Or rebuild the five marts and their upstream models
+.venv-duckdb/Scripts/dbt run --select +path:models/marts
 .venv-duckdb/Scripts/dbt test
 ```
 
 Notes:
 
-- Raw tables live in the `raw` schema (`raw.sales`, `raw.products`, ...). The
-  five published marts land in `main` as `mart_revenue`, `mart_product`,
-  `mart_customer`, `mart_salesperson`, and `mart_geography`.
+- The `raw` schema holds the source tables, such as `raw.sales`.
+- `staging` holds source-facing views such as `staging.stg_sales`.
+- `intermediate` holds joins, calculations, and reusable aggregates such as
+  `intermediate.int_sales_daily`.
+- `marts` holds the five tables published for Power BI, such as
+  `marts.mart_revenue`.
 - DuckDB allows one writer at a time: don't run two `dbt build`s concurrently, and avoid refreshing Power BI while building.
 - `fmcg.duckdb` / `*.duckdb.wal` are gitignored; rebuild them any time with the two commands above.
-- When upgrading an existing warehouse from the former multi-table mart layout,
-  recreate `fmcg.duckdb` once before loading and building. dbt does not remove
-  relations automatically when their model files are deleted.
+- To migrate an existing `fmcg.duckdb`, run `dbt build` against that file. Then
+  refresh the database navigator and select the five Power BI tables under
+  `marts`. dbt leaves existing relations in `main` when a model moves.
 - The legacy manual pipeline in `sql/` and the MySQL server are kept for reference/rollback only (see tag `mysql-baseline`).
+
+### Daily sales time series
+
+The seven CSV files form one historical source snapshot. `sales.csv` provides
+the transaction timestamp in `SalesDate`. The other six files provide product,
+category, customer, employee, city, and country attributes through the existing
+staging and dimension models.
+
+`intermediate.int_sales_daily` has one row per calendar day with dated sales.
+It contains transaction count (one row per `SalesID`), units sold, corrected
+revenue, and distinct customers. A missing `SalesDate` stays in the transaction
+model and is excluded from daily metrics. Days without recorded sales are
+absent. For a customer count across multiple days, count distinct customers
+from the transaction model over that date range.
+
+```sql
+select SalesDay, total_transactions, total_quantity, total_revenue, total_customers
+from intermediate.int_sales_daily
+order by SalesDay;
+```
+
+### Run the Airflow DAGs locally
+
+Start Docker Desktop in Linux container mode, then run this from the project root.
+
+```powershell
+docker compose -f airflow/compose.yaml up --build -d
+```
+
+Open the local Airflow UI at `http://localhost:8080`. This Compose configuration
+grants admin access on the loopback-only UI for local development.
+
+1. Unpause and trigger `fmcg_build_warehouse`. It loads the seven files in
+   `Dataset/`, runs dbt and validates the resulting warehouse before publishing
+   `airflow/warehouse/fmcg.duckdb`. Check the `load_raw` task log for source file
+   errors. Point the DuckDB connection used by Power BI at the published file.
+2. Unpause and trigger `fmcg_replay_daily_sales`. Supply inclusive ISO dates in
+   `start_date` and `end_date`, such as `2018-01-01` and `2018-01-03`. Use the
+   same date twice for a single day. Replay replaces the selected rows in
+   `intermediate.int_sales_daily` in one transaction. Run the build DAG when new CSVs
+   need to refresh all five Power BI marts.
+
+The `duckdb_writer` Airflow pool serializes access to the published file. End
+external write sessions and pause Power BI refreshes during publication or replay
+if file locks interfere. Logs and retryable build files are stored by DAG run
+under `airflow/warehouse/`. Remove old run directories once no task needs to
+retry them.
+
+To try the DAGs with the small fixture and an independent warehouse, run the
+following in a fresh PowerShell session. Fixture dates span
+`2018-01-05` through `2018-03-01`.
+
+```powershell
+$env:FMCG_DATASET_DIR = '../ci/fixtures'
+$env:FMCG_WAREHOUSE_DIR = './warehouse/fixture'
+$env:AIRFLOW_PORT = '18082'
+docker compose -p fmcg-airflow-smoke -f airflow/compose.yaml up --build -d
+```
+
+Open `http://localhost:18082` for the fixture stack. Its DuckDB file is
+`airflow/warehouse/fixture/fmcg.duckdb`.
 
 ## CI/CD with GitHub Actions
 
 The workflow in `.github/workflows/ci-cd.yml` has three stages:
 
-1. Every pull request and push to `main` loads the small synthetic dataset in
-   `ci/fixtures/`, runs `dbt build`, checks deterministic business results, and
-   generates dbt documentation. This stage does not use repository secrets.
-2. A successful `main` build downloads the full CSV dataset, verifies its
+1. Every pull request and push to `main` runs two parallel jobs with
+   `ci/fixtures/`. **Validate dbt project** builds the warehouse, validates
+   fixture metrics, tests replay twice on a temporary warehouse copy, and
+   generates dbt documentation. **Airflow smoke test** runs both DAGs through
+   Docker Compose and checks the published fixture after each run. Both jobs
+   use synthetic data and run without repository secrets.
+2. After **Validate dbt project** succeeds on `main`, the enabled release job
+   downloads the full CSV dataset, verifies its
    SHA-256 checksum, builds a fresh DuckDB warehouse, and uploads the database
    with build metadata as a seven-day workflow artifact.
 3. The same successful release publishes the generated dbt documentation to
    GitHub Pages. A failed release does not replace the currently published site.
 
-Full-data delivery is disabled until all of the following GitHub repository
-settings are configured:
+The release uses the shared Google Drive ZIP and its pinned SHA-256 in the
+workflow by default. Set the Actions repository variable
+`FMCG_RELEASE_ENABLED` to `true` to enable releases on `main`. In
+**Settings → Pages**, select **GitHub Actions** as the Pages source.
 
-1. Create a ZIP archive containing exactly these files at the archive root:
-   `sales.csv`, `products.csv`, `categories.csv`, `customers.csv`, `cities.csv`,
-   `countries.csv`, and `employees.csv`.
-2. Host the ZIP at a private HTTPS download URL that GitHub Actions can access.
-3. Add an Actions repository secret named `FMCG_DATASET_URL` containing that
-   URL.
-4. Add an Actions repository variable named `FMCG_DATASET_SHA256` containing
-   the archive's 64-character SHA-256 digest. On Windows, obtain it with
-   `Get-FileHash dataset.zip -Algorithm SHA256`.
-5. In **Settings -> Pages**, select **GitHub Actions** as the Pages source.
-6. Add the Actions repository variable `FMCG_RELEASE_ENABLED` with the value
-   `true`.
+To use a different archive, set the Actions repository secret
+`FMCG_DATASET_URL` to its direct HTTPS download URL and the repository variable
+`FMCG_DATASET_SHA256` to that archive's checksum. On Windows, compute it with
+`Get-FileHash dataset.zip -Algorithm SHA256`. The ZIP must contain
+`sales.csv`, `products.csv`, `categories.csv`, `customers.csv`, `cities.csv`,
+`countries.csv`, and `employees.csv` at its root.
 
 The release can also be rerun manually from the Actions tab on `main`. Because
 this repository is public, users with repository read access can download its
@@ -132,11 +196,14 @@ For branch protection, require the `CI/CD / Validate dbt project` status check
 before merging into `main`. To reproduce the validation locally in PowerShell:
 
 ```powershell
+. .venv-duckdb/Scripts/Activate.ps1
 $env:FMCG_DB_PATH = "$PWD/fmcg-ci.duckdb"
-.venv-duckdb/Scripts/python scripts/load_raw.py --csv-dir ci/fixtures
-.venv-duckdb/Scripts/dbt build --profiles-dir ci
-.venv-duckdb/Scripts/python scripts/assert_ci_results.py --db-path $env:FMCG_DB_PATH
-.venv-duckdb/Scripts/dbt docs generate --profiles-dir ci --static
+python scripts/load_raw.py --csv-dir ci/fixtures
+dbt build --profiles-dir ci
+python scripts/assert_ci_results.py --db-path $env:FMCG_DB_PATH
+python scripts/validate_warehouse.py --db-path $env:FMCG_DB_PATH
+python scripts/assert_ci_replay.py --db-path $env:FMCG_DB_PATH
+dbt docs generate --profiles-dir ci --static
 ```
 
 ## SQL Summary Pipeline (legacy, MySQL)
@@ -174,11 +241,11 @@ Power BI dashboards are stored in `dashboards/`.
 
 | Dashboard | Power BI table | Business focus |
 |---|---|---|
-| `revenue change.pbix` | `main.mart_revenue` | Revenue trend and category contribution |
-| `Product Allocation and Classification.pbix` | `main.mart_product` | Product ranking, product class, and quantity vs revenue |
-| `Customer_behavior.pbix` | `main.mart_customer` | Customer segmentation, repeat customers, AOV, basket size |
-| `Salepersons summary.pbix` | `main.mart_salesperson` | Salesperson revenue, transactions, and monthly trend |
-| `Geographic_summary.pbix` | `main.mart_geography` | City, region, and market concentration analysis |
+| `revenue change.pbix` | `marts.mart_revenue` | Revenue trend and category contribution |
+| `Product Allocation and Classification.pbix` | `marts.mart_product` | Product ranking, product class, and quantity vs revenue |
+| `Customer_behavior.pbix` | `marts.mart_customer` | Customer segmentation, repeat customers, AOV, basket size |
+| `Salepersons summary.pbix` | `marts.mart_salesperson` | Salesperson revenue, transactions, and monthly trend |
+| `Geographic_summary.pbix` | `marts.mart_geography` | City, region, and market concentration analysis |
 
 Dashboard screenshots are available in `dashboards/screenshots/`.
 
@@ -268,11 +335,11 @@ country or region selection recalculates the ranking inside that selection.
 
 ### Migrating dashboards to DuckDB
 
-The dashboards currently keep refreshing from the legacy MySQL tables. When ready to move them onto `fmcg.duckdb`:
+Use a DuckDB warehouse built with the schema layout above for the Power BI connection.
 
 1. Install the DuckDB ODBC driver (Windows x64) from `github.com/duckdb/duckdb-odbc` releases.
-2. Create a System DSN (ODBC Data Sources (64-bit)) named e.g. `FMCG DuckDB`, pointing the database at the project's `fmcg.duckdb`.
-3. In each PBIX: Power Query -> replace the MySQL source with `Get Data -> ODBC -> FMCG DuckDB`, then map the dashboard to the single `main.mart_*` table listed above.
+2. Create a System DSN (ODBC Data Sources (64-bit)) named e.g. `FMCG DuckDB`, pointing at the project's `fmcg.duckdb`.
+3. In each PBIX, replace the MySQL source in Power Query using `Get Data -> ODBC -> FMCG DuckDB`, then map the dashboard to its `marts.mart_*` table listed above.
 4. Caveat: DuckDB is single-writer. Close/finish dashboard refreshes before running `dbt build`, or export marts to Parquet and point Power BI at the files instead.
 
 ## Business Insights

@@ -33,13 +33,35 @@ def parse_args() -> argparse.Namespace:
 
 
 def require_configuration() -> tuple[str, str]:
-    url = os.environ.get("FMCG_DATASET_URL", "")
+    url = os.environ.get("FMCG_DATASET_URL", "").strip()
     checksum = os.environ.get("FMCG_DATASET_SHA256", "").strip().lower()
 
-    if urllib.parse.urlparse(url).scheme != "https":
-        raise SystemExit("FMCG_DATASET_URL must be a non-empty HTTPS URL")
-    if not re.fullmatch(r"[0-9a-f]{64}", checksum):
-        raise SystemExit("FMCG_DATASET_SHA256 must contain 64 hexadecimal characters")
+    errors = []
+    if not url:
+        errors.append(
+            "Set the GitHub Actions repository secret FMCG_DATASET_URL "
+            "to the HTTPS download URL of the dataset ZIP."
+        )
+    else:
+        try:
+            parsed_url = urllib.parse.urlsplit(url)
+            valid_url = parsed_url.scheme == "https" and parsed_url.hostname
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            errors.append(
+                "FMCG_DATASET_URL must be an absolute HTTPS download URL "
+                "with a hostname."
+            )
+    if not checksum:
+        errors.append(
+            "Set the GitHub Actions repository variable FMCG_DATASET_SHA256 "
+            "to the SHA-256 digest of the same ZIP."
+        )
+    elif not re.fullmatch(r"[0-9a-f]{64}", checksum):
+        errors.append("FMCG_DATASET_SHA256 must contain 64 hexadecimal characters.")
+    if errors:
+        raise SystemExit("\n".join(errors))
     return url, checksum
 
 
